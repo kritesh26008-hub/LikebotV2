@@ -37,7 +37,7 @@ jobs:
           if (Get-LocalUser -Name 'rdpuser' -ErrorAction SilentlyContinue) {
             Set-LocalUser -Name 'rdpuser' -Password $securePwd
           } else {
-            New-LocalUser -Name 'rdpuser' -Password $securePwd -FullName 'RDP User' -Description 'Temporary RDP user' -PasswordNeverExpires -AccountNeverExpires | Out-Null
+            New-LocalUser -Name 'rdpuser' -Password $securePwd -Description 'Temporary RDP user' -PasswordNeverExpires -AccountNeverExpires | Out-Null
           }
           Add-LocalGroupMember -Group 'Administrators' -Member 'rdpuser' -ErrorAction Stop
           Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'rdpuser' -ErrorAction Stop
