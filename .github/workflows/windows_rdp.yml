@@ -1,0 +1,142 @@
+name: 🚀 High-Speed Windows RDP (GitHub Azure Runner via Tailscale)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-rdp
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: ⚙️ Enable Windows Remote Desktop (RDP) & Configure User
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw 'Repository secret RDP_PASSWORD is not set.'
+          }
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0 -Type DWord
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 0 -Type DWord
+          try {
+            Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction Stop
+          } catch {
+            Write-Host "Note: built-in Remote Desktop firewall group was not enabled: $($_.Exception.Message)"
+          }
+          New-NetFirewallRule -DisplayName 'RDP over Tailscale' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -Profile Any | Out-Null
+          & net.exe user rdpuser "$env:RDP_PASSWORD" /add
+          if ($LASTEXITCODE -ne 0) { throw "Failed to create rdpuser (exit code $LASTEXITCODE)." }
+          & net.exe localgroup Administrators rdpuser /add
+          if ($LASTEXITCODE -ne 0) { throw "Failed to add rdpuser to Administrators (exit code $LASTEXITCODE)." }
+          & net.exe localgroup "Remote Desktop Users" rdpuser /add
+          if ($LASTEXITCODE -ne 0) { throw "Failed to add rdpuser to Remote Desktop Users (exit code $LASTEXITCODE)." }
+          Set-Service -Name TermService -StartupType Automatic
+          Restart-Service -Name TermService -Force
+          Start-Sleep -Seconds 3
+          $listen = Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue
+          if (-not $listen) { throw 'Nothing is listening on TCP port 3389.' }
+          Write-Host '✅ RDP is enabled and TermService is listening on port 3389.'
+          Write-Host '✅ Local admin user "rdpuser" created; password is taken from the RDP_PASSWORD secret (masked).'
+
+      - name: 🔑 Mint ephemeral Tailscale auth key
+        id: tailscale
+        shell: pwsh
+        env:
+          TS_API_KEY: ${{ secrets.TAILSCALE_API_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:TS_API_KEY)) {
+            throw 'Repository secret TAILSCALE_API_KEY is not set.'
+          }
+          $basic = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$($env:TS_API_KEY):"))
+          $body = @{
+            capabilities = @{
+              devices = @{
+                create = @{
+                  reusable      = $false
+                  ephemeral     = $true
+                  preauthorized = $true
+                }
+              }
+            }
+            expirySeconds = 3600
+          } | ConvertTo-Json -Depth 8
+          $resp = Invoke-RestMethod -Method Post -Uri 'https://api.tailscale.com/api/v2/tailnet/-/keys' -Headers @{ Authorization = "Basic $basic" } -ContentType 'application/json' -Body $body
+          if ([string]::IsNullOrWhiteSpace($resp.key)) { throw 'Tailscale API did not return an auth key.' }
+          Write-Host "::add-mask::$($resp.key)"
+          "auth_key=$($resp.key)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "✅ Minted ephemeral Tailscale auth key (id: $($resp.id), expires: $($resp.expires))."
+
+      - name: ⬇️ Install & Connect Tailscale
+        id: connect
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ steps.tailscale.outputs.auth_key }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = Join-Path $env:RUNNER_TEMP 'tailscale-setup-amd64.msi'
+          Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $msi -UseBasicParsing
+          $args = @('/i', "`"$msi`"", '/quiet', '/norestart', 'TS_NOLAUNCH=1')
+          $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList $args -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Tailscale MSI installation failed (exit code $($p.ExitCode))." }
+          $tailscaleExe = 'C:\Program Files\Tailscale\tailscale.exe'
+          if (-not (Test-Path $tailscaleExe)) { throw "Tailscale CLI not found at $tailscaleExe" }
+          Start-Service -Name Tailscale -ErrorAction SilentlyContinue
+          $hostname = "gh-rdp-${{ github.run_id }}"
+          & $tailscaleExe up "--auth-key=$env:TS_AUTHKEY" "--hostname=$hostname" --accept-dns=false --shields-up=false --unattended --reset --timeout=180s
+          if ($LASTEXITCODE -ne 0) { throw "tailscale up failed (exit code $LASTEXITCODE)." }
+          $ip = $null
+          for ($i = 0; $i -lt 30; $i++) {
+            $candidate = (& $tailscaleExe ip -4 2>$null | Select-Object -First 1)
+            if ($candidate) { $ip = $candidate.Trim(); break }
+            Start-Sleep -Seconds 2
+          }
+          if (-not $ip) { throw 'Tailscale did not report an IPv4 address.' }
+          & $tailscaleExe status
+          $lines = @(
+            '=================================================================='
+            '🎉 WINDOWS RDP IS READY!'
+            '=================================================================='
+            "🖥️  Tailscale IP  : $ip"
+            '🔌  Port          : 3389'
+            '👤  Username      : rdpuser   (or .\rdpuser)'
+            '🔑  Password      : [set from repository secret RDP_PASSWORD - masked in logs]'
+            "🏷️  Tailnet host  : $hostname"
+            '⚡  Network       : Tailscale WireGuard (private, peer-to-peer)'
+            '⏱️  Duration      : up to ~6 hours (keep-alive loop)'
+            '=================================================================='
+            'Connect only from a device logged in to the SAME Tailscale tailnet.'
+            '=================================================================='
+          )
+          $lines | ForEach-Object { Write-Host $_ }
+          $lines -join "`n" | Out-File -FilePath (Join-Path $env:RUNNER_TEMP 'rdp-details.txt') -Encoding utf8
+          "ip=$ip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "hostname=$hostname" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: 📤 Upload RDP details artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdp-details
+          path: ${{ runner.temp }}/rdp-details.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: ⏳ Keep-Alive Runner (Up to 6 Hours Active)
+        shell: pwsh
+        run: |
+          $totalMinutes = 350
+          for ($i = 1; $i -le $totalMinutes; $i++) {
+            Start-Sleep -Seconds 60
+            if ($i % 10 -eq 0) {
+              Write-Host "🟢 Windows RDP Active: $i / $totalMinutes minutes"
+            }
+          }
