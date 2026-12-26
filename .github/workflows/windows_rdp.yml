@@ -33,12 +33,14 @@ jobs:
             Write-Host "Note: built-in Remote Desktop firewall group was not enabled: $($_.Exception.Message)"
           }
           New-NetFirewallRule -DisplayName 'RDP over Tailscale' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -Profile Any | Out-Null
-          & net.exe user rdpuser "$env:RDP_PASSWORD" /add
-          if ($LASTEXITCODE -ne 0) { throw "Failed to create rdpuser (exit code $LASTEXITCODE)." }
-          & net.exe localgroup Administrators rdpuser /add
-          if ($LASTEXITCODE -ne 0) { throw "Failed to add rdpuser to Administrators (exit code $LASTEXITCODE)." }
-          & net.exe localgroup "Remote Desktop Users" rdpuser /add
-          if ($LASTEXITCODE -ne 0) { throw "Failed to add rdpuser to Remote Desktop Users (exit code $LASTEXITCODE)." }
+          $securePwd = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          if (Get-LocalUser -Name 'rdpuser' -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name 'rdpuser' -Password $securePwd
+          } else {
+            New-LocalUser -Name 'rdpuser' -Password $securePwd -FullName 'RDP User' -Description 'Temporary RDP user' -PasswordNeverExpires -AccountNeverExpires | Out-Null
+          }
+          Add-LocalGroupMember -Group 'Administrators' -Member 'rdpuser' -ErrorAction Stop
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'rdpuser' -ErrorAction Stop
           Set-Service -Name TermService -StartupType Automatic
           Restart-Service -Name TermService -Force
           Start-Sleep -Seconds 3
